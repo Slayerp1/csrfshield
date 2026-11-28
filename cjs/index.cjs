@@ -334,6 +334,8 @@ function isMaskedToken(value) {
 const VERSION = 'v1';
 const TOKEN_RE = /^v1\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[0-9a-z]+\.[A-Za-z0-9_-]+$/;
 const COOKIE_VALUE_RE = /^[A-Za-z0-9._~-]+$/;
+const COOKIE_PATH_RE = /^[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]+$/;
+const COOKIE_DOMAIN_RE = /^\.?(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\.(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*$/;
 const SESSION_RE = /^[\x21-\x7e]*$/;
 const SESSION_MAX_LENGTH = 256;
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
@@ -578,10 +580,12 @@ function normalizeSecrets(input) {
   return Object.freeze(values.slice());
 }
 
+const MAX_AGE_UNSET = Symbol('csrfshield.maxAge.unset');
+
 function normalizeCookie(input) {
   const source = input && typeof input === 'object' ? input : {};
   const name = typeof source.name === 'string' && source.name.length ? source.name : '__Host-csrf';
-  const path = typeof source.path === 'string' && source.path.startsWith('/') ? source.path : '/';
+  const path = source.path === undefined ? '/' : source.path;
   const secure = source.secure !== false;
   const httpOnly = source.httpOnly !== false;
   const sameSite = source.sameSite === undefined ? 'Lax' : source.sameSite;
@@ -592,9 +596,19 @@ function normalizeCookie(input) {
   }
   if (name.startsWith('__Secure-') && !secure) fail(CODE.INVALID_CONFIG, '__Secure- cookies require Secure');
   if (!/^[A-Za-z0-9_-]+$/.test(name)) fail(CODE.INVALID_CONFIG, 'cookie name contains invalid characters');
-  let maxAge = source.maxAge === undefined ? null : source.maxAge;
-  if (maxAge !== null && (!Number.isInteger(maxAge) || maxAge < 0)) fail(CODE.INVALID_CONFIG, 'cookie maxAge must be a non-negative integer');
-  return Object.freeze({ name, path, secure, httpOnly, sameSite, domain: source.domain || null, maxAge });
+  if (typeof path !== 'string' || !path.startsWith('/') || !COOKIE_PATH_RE.test(path)) {
+    fail(CODE.INVALID_CONFIG, 'cookie path must start with / and contain only cookie-path characters');
+  }
+  const domain = source.domain === undefined || source.domain === null ? null : source.domain;
+  if (domain !== null && (typeof domain !== 'string' || !COOKIE_DOMAIN_RE.test(domain))) {
+    fail(CODE.INVALID_CONFIG, 'cookie domain is not a valid serialized domain value');
+  }
+  const maxAge = source.maxAge === undefined ? MAX_AGE_UNSET : source.maxAge;
+  if (maxAge !== MAX_AGE_UNSET && (!Number.isSafeInteger(maxAge) || maxAge < 0)) fail(CODE.INVALID_CONFIG, 'cookie maxAge must be a non-negative safe integer');
+  return {
+    cookie: Object.freeze({ name, path, secure, httpOnly, sameSite, domain, maxAge: maxAge === MAX_AGE_UNSET ? null : maxAge }),
+    configuredMaxAge: maxAge
+  };
 }
 
 function normalizeCrypto(input) {
@@ -627,7 +641,9 @@ function createShield(options = {}) {
   if (!options || typeof options !== 'object') fail(CODE.INVALID_CONFIG, 'options must be an object');
   if (options.secrets === undefined && options.secret === undefined) fail(CODE.WEAK_SECRET, 'secrets are required');
   const secrets = normalizeSecrets(options.secrets !== undefined ? options.secrets : options.secret);
-  const cookie = normalizeCookie(options.cookie);
+  const normalizedCookie = normalizeCookie(options.cookie);
+  const cookie = normalizedCookie.cookie;
+  const configuredMaxAge = normalizedCookie.configuredMaxAge;
   const crypto = normalizeCrypto(options.crypto);
   const header = typeof options.header === 'string' && options.header.length ? options.header : 'x-csrf-token';
   const bodyField = typeof options.bodyField === 'string' && options.bodyField.length ? options.bodyField : '_csrf';
@@ -723,19 +739,23 @@ function createShield(options = {}) {
   }
 
   function serializeCookie(token, settings = {}) {
-    if (typeof token !== 'string' || token.length === 0) fail(CODE.INVALID_TOKEN, 'cookie token must be a non-empty string');
+    if (typeof token !== 'string' || token.length === 0 || !COOKIE_VALUE_RE.test(token)) {
+      fail(CODE.INVALID_TOKEN, 'cookie token contains characters outside the cookie-value grammar');
+    }
     const segments = [cookie.name + '=' + token, 'Path=' + cookie.path];
     if (cookie.domain) segments.push('Domain=' + cookie.domain);
     if (cookie.secure) segments.push('Secure');
     if (cookie.httpOnly) segments.push('HttpOnly');
     segments.push('SameSite=' + cookie.sameSite);
-    const maxAge = settings.maxAge === undefined ? cookie.maxAge : settings.maxAge;
-    if (maxAge !== null) segments.push('Max-Age=' + maxAge);
+    const maxAge = settings.maxAge === undefined ? configuredMaxAge : settings.maxAge;
+    if (maxAge !== MAX_AGE_UNSET && (!Number.isSafeInteger(maxAge) || maxAge < 0)) fail(CODE.INVALID_CONFIG, 'cookie maxAge must be a non-negative safe integer');
+    if (maxAge !== MAX_AGE_UNSET) segments.push('Max-Age=' + maxAge);
     return segments.join('; ');
   }
 
   function clearCookie() {
-    return cookie.name + '=; Path=' + cookie.path + '; Max-Age=0' +
+    return cookie.name + '=; Path=' + cookie.path +
+      (cookie.domain ? '; Domain=' + cookie.domain : '') + '; Max-Age=0' +
       (cookie.secure ? '; Secure' : '') + (cookie.httpOnly ? '; HttpOnly' : '') + '; SameSite=' + cookie.sameSite;
   }
 

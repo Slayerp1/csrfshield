@@ -118,6 +118,31 @@ test('cookie maxAge must be a non-negative integer', () => {
   assert.match(esm.createShield({ secrets: [SECRET], cookie: { maxAge: 120 } }).serializeCookie('x'), /Max-Age=120$/);
 });
 
+test('explicit cookie path is validated before the root default applies', () => {
+  for (const pathValue of ['api', 'relative/path', '', null, 0, false]) {
+    expectCode(test, () => esm.createShield({ secrets: [SECRET], cookie: { name: 'csrf', path: pathValue } }), CODE.INVALID_CONFIG, 'path ' + JSON.stringify(pathValue));
+  }
+  assert.equal(esm.createShield({ secrets: [SECRET], cookie: { name: 'csrf' } }).cookie.path, '/');
+  assert.equal(esm.createShield({ secrets: [SECRET], cookie: { name: 'csrf', path: '/api' } }).cookie.path, '/api');
+});
+
+test('cookie maxAge requires a safe integer in configuration and overrides', () => {
+  const unsafeAges = [Number.MAX_SAFE_INTEGER + 1, 1e21, Infinity, -Infinity, NaN, 1.5, -1];
+  for (const maxAge of unsafeAges) {
+    expectCode(test, () => esm.createShield({ secrets: [SECRET], cookie: { maxAge } }), CODE.INVALID_CONFIG, 'configured maxAge ' + String(maxAge));
+    const plain = shield();
+    expectCode(test, () => plain.serializeCookie('x', { maxAge }), CODE.INVALID_CONFIG, 'override maxAge ' + String(maxAge));
+  }
+  assert.match(esm.createShield({ secrets: [SECRET], cookie: { maxAge: Number.MAX_SAFE_INTEGER } }).serializeCookie('x'), /Max-Age=9007199254740991$/);
+});
+
+test('explicit null cookie maxAge is rejected in configuration and overrides', () => {
+  expectCode(test, () => esm.createShield({ secrets: [SECRET], cookie: { maxAge: null } }), CODE.INVALID_CONFIG, 'configured null maxAge');
+  const plain = shield();
+  expectCode(test, () => plain.serializeCookie('x', { maxAge: null }), CODE.INVALID_CONFIG, 'serialize null maxAge');
+  expectCode(test, () => plain.issueCookie({}, { maxAge: null }), CODE.INVALID_CONFIG, 'issue null maxAge');
+});
+
 test('token TTL and clock skew configuration boundaries', () => {
   expectCode(test, () => esm.createShield({ secrets: [SECRET], tokenTtlMs: -1 }), CODE.INVALID_CONFIG, 'negative ttl');
   expectCode(test, () => esm.createShield({ secrets: [SECRET], tokenTtlMs: 1.5 }), CODE.INVALID_CONFIG, 'fractional ttl');
@@ -515,6 +540,25 @@ test('clearCookie removes the cookie with a zero Max-Age', () => {
 test('serializeCookie rejects empty tokens', () => {
   const plain = shield();
   expectCode(test, () => plain.serializeCookie(''), CODE.INVALID_TOKEN, 'empty token');
+});
+
+test('cookie serialization rejects token path domain and maxAge injection', () => {
+  const plain = shield();
+  for (const token of ['abc\r\nSet-Cookie: attacker=1', 'abc\nSet-Cookie: attacker=1', 'abc; Domain=attacker.example', 'abc, Domain=attacker.example', 'abc\u0000x']) {
+    expectCode(test, () => plain.serializeCookie(token), CODE.INVALID_TOKEN, 'token ' + JSON.stringify(token));
+  }
+  for (const pathValue of ['/\r\nX-Bad: 1', '/\nX-Bad: 1', '/; Domain=attacker.example', '/,x', '/ bad', '/\\bad']) {
+    expectCode(test, () => esm.createShield({ secrets: [SECRET], cookie: { name: 'csrf', path: pathValue } }), CODE.INVALID_CONFIG, 'path ' + JSON.stringify(pathValue));
+  }
+  for (const domain of ['example.com; Secure', 'example.com, Secure', 'example.com\r\nX-Bad: 1', 'example.com\nX-Bad: 1', 'bad domain.example', '-bad.example', 'bad-.example', '.']) {
+    expectCode(test, () => esm.createShield({ secrets: [SECRET], cookie: { name: 'csrf', domain } }), CODE.INVALID_CONFIG, 'domain ' + JSON.stringify(domain));
+  }
+  for (const maxAge of ['1\r\nX-Bad: 1', '1; Secure', 1.5, -1]) {
+    expectCode(test, () => plain.serializeCookie('x', { maxAge }), CODE.INVALID_CONFIG, 'maxAge ' + JSON.stringify(maxAge));
+  }
+  const custom = esm.createShield({ secrets: [SECRET], cookie: { name: 'csrf', path: '/api', domain: 'example.com' } });
+  assert.match(custom.serializeCookie('x'), /^csrf=x; Path=\/api; Domain=example\.com/);
+  assert.equal(custom.clearCookie(), 'csrf=; Path=/api; Domain=example.com; Max-Age=0; Secure; HttpOnly; SameSite=Lax');
 });
 
 test('parseCookie uses the configured cookie name', () => {
